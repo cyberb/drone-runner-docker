@@ -1,0 +1,22 @@
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS tmate
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) t=amd64 ;; arm64) t=arm64v8 ;; arm) t=arm32v7 ;; esac \
+ && wget -q https://github.com/tmate-io/tmate/releases/download/2.4.0/tmate-2.4.0-static-linux-$t.tar.xz \
+ && tar -xf tmate-2.4.0-static-linux-$t.tar.xz \
+ && mv tmate-2.4.0-static-linux-$t/tmate /bin/tmate \
+ && chmod +x /bin/tmate
+
+FROM alpine:3.21
+ARG TARGETARCH
+EXPOSE 3000
+
+ENV GODEBUG=netdns=go
+ENV DRONE_PLATFORM_OS=linux
+ENV DRONE_PLATFORM_ARCH=$TARGETARCH
+
+COPY --from=tmate /bin/tmate /bin/
+
+LABEL com.centurylinklabs.watchtower.stop-signal="SIGINT"
+
+ADD release/linux/$TARGETARCH/drone-runner-docker /bin/
+ENTRYPOINT ["/bin/drone-runner-docker"]

@@ -6,6 +6,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"io/ioutil"
 	"os"
@@ -32,17 +33,21 @@ type Opts struct {
 	HidePull bool
 }
 
+const pullAttempts = 5
+
 // Docker implements a Docker pipeline engine.
 type Docker struct {
-	client   client.APIClient
-	hidePull bool
+	client      client.APIClient
+	hidePull    bool
+	pullBackoff time.Duration
 }
 
 // New returns a new engine.
 func New(client client.APIClient, opts Opts) *Docker {
 	return &Docker{
-		client:   client,
-		hidePull: opts.HidePull,
+		client:      client,
+		hidePull:    opts.HidePull,
+		pullBackoff: 5 * time.Second,
 	}
 }
 
@@ -64,6 +69,16 @@ func (e *Docker) Ping(ctx context.Context) error {
 // Setup the pipeline environment.
 func (e *Docker) Setup(ctx context.Context, specv runtime.Spec) error {
 	spec := specv.(*Spec)
+
+	for _, step := range spec.Steps {
+		if !step.Detach || step.Pull == PullNever {
+			continue
+		}
+		if err := e.ensureImage(ctx, step); err != nil {
+			return fmt.Errorf("cannot pull image %s for %s: %w", step.Image, step.Name, errors.TrimExtraInfo(err))
+		}
+		step.Pull = PullIfNotExists
+	}
 
 	// creates the default temporary (local) volumes
 	// that are mounted into each container step.
@@ -229,31 +244,76 @@ func (e *Docker) Run(ctx context.Context, specv runtime.Spec, stepv runtime.Step
 // emulate docker commands
 //
 
-func (e *Docker) create(ctx context.Context, spec *Spec, step *Step, output io.Writer) error {
-	// create pull options with encoded authorization credentials.
-	pullopts := types.ImagePullOptions{}
-	if step.Auth != nil {
-		pullopts.RegistryAuth = auths.Header(
-			step.Auth.Username,
-			step.Auth.Password,
-		)
+func (e *Docker) ensureImage(ctx context.Context, step *Step) error {
+	if !pullRequired(step) {
+		_, _, err := e.client.ImageInspectWithRaw(ctx, step.Image)
+		if err == nil {
+			return nil
+		}
+		if !client.IsErrNotFound(err) {
+			return err
+		}
 	}
+	return e.pull(ctx, step, ioutil.Discard)
+}
 
+func (e *Docker) pull(ctx context.Context, step *Step, output io.Writer) error {
+	opts := pullOptions(step)
+	backoff := e.pullBackoff
+	for attempt := 1; ; attempt++ {
+		err := e.pullOnce(ctx, step.Image, opts, output)
+		if err == nil || attempt == pullAttempts || !retryablePull(err) || ctx.Err() != nil {
+			return err
+		}
+		logger.FromContext(ctx).
+			WithError(err).
+			WithField("image", step.Image).
+			WithField("attempt", attempt).
+			Warnln("cannot pull image, retrying")
+		fmt.Fprintf(output, "cannot pull %s: %s, retrying in %s\n", step.Image, err, backoff)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		backoff *= 2
+	}
+}
+
+func (e *Docker) pullOnce(ctx context.Context, name string, opts types.ImagePullOptions, output io.Writer) error {
+	rc, err := e.client.ImagePull(ctx, name, opts)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	if e.hidePull {
+		output = ioutil.Discard
+	}
+	return jsonmessage.Copy(rc, output)
+}
+
+func pullRequired(step *Step) bool {
+	return step.Pull == PullAlways || (step.Pull == PullDefault && image.IsLatest(step.Image))
+}
+
+func pullOptions(step *Step) types.ImagePullOptions {
+	opts := types.ImagePullOptions{}
+	if step.Auth != nil {
+		opts.RegistryAuth = auths.Header(step.Auth.Username, step.Auth.Password)
+	}
+	return opts
+}
+
+func retryablePull(err error) bool {
+	return !errdefs.IsNotFound(err) && !errdefs.IsUnauthorized(err) && !errdefs.IsForbidden(err)
+}
+
+func (e *Docker) create(ctx context.Context, spec *Spec, step *Step, output io.Writer) error {
 	// automatically pull the latest version of the image if requested
 	// by the process configuration, or if the image is :latest
-	if step.Pull == PullAlways ||
-		(step.Pull == PullDefault && image.IsLatest(step.Image)) {
-		rc, pullerr := e.client.ImagePull(ctx, step.Image, pullopts)
-		if pullerr == nil {
-			if e.hidePull {
-				io.Copy(ioutil.Discard, rc)
-			} else {
-				jsonmessage.Copy(rc, output)
-			}
-			rc.Close()
-		}
-		if pullerr != nil {
-			return pullerr
+	if pullRequired(step) {
+		if err := e.pull(ctx, step, output); err != nil {
+			return err
 		}
 	}
 
@@ -268,17 +328,9 @@ func (e *Docker) create(ctx context.Context, spec *Spec, step *Step, output io.W
 	// automatically pull and try to re-create the image if the
 	// failure is caused because the image does not exist.
 	if client.IsErrNotFound(err) && step.Pull != PullNever {
-		rc, pullerr := e.client.ImagePull(ctx, step.Image, pullopts)
-		if pullerr != nil {
-			return pullerr
+		if err := e.pull(ctx, step, output); err != nil {
+			return err
 		}
-
-		if e.hidePull {
-			io.Copy(ioutil.Discard, rc)
-		} else {
-			jsonmessage.Copy(rc, output)
-		}
-		rc.Close()
 
 		// once the image is successfully pulled we attempt to
 		// re-create the container.
